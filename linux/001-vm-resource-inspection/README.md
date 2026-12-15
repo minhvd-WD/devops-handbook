@@ -1,6 +1,6 @@
 # Linux VM Resource Inspection: From Metrics to Bottlenecks
 
-*DevOps Handbook #001 — Linux Fundamentals · Version 2.0*
+*DevOps Handbook #001 — Linux Fundamentals · Version 2.1*
 
 ## Introduction
 
@@ -17,28 +17,50 @@ The database runs on a Linux VM with 4 vCPUs, 8 GiB RAM, a 30 GiB root filesyste
 
 All outputs in this running example are **synthetic teaching data**, collected conceptually during the same incident. They are abbreviated, not a recording from a real production system.
 
-### Where each metric fits
+### Diagram 1 — VM resource architecture
 
-A database request travels through multiple resources. A delay anywhere along the path can increase application latency.
+First, understand what the VM does. An application sends a SQL request over the network to a PostgreSQL backend process. That process uses CPU to execute instructions and RAM for working data and cache. It requests storage I/O when necessary.
 
 ```mermaid
 flowchart TD
-    A["API client"] --> N["Network interface"]
-    N --> P["PostgreSQL backend process"]
-    P --> C["CPU: execute query"]
-    C --> M["RAM: buffers and page cache"]
-    M -->|"Cache miss or durable write"| Q["Block I/O queue"]
-    Q --> D["Virtual disk / storage backend"]
-    N -.-> N1["RX/TX errors, drops, socket statistics"]
-    P -.-> P1["Process CPU, state, thread count"]
-    C -.-> C1["CPU us, sy, id, wa, st"]
-    M -.-> M1["Free, available, swap, si/so"]
-    Q -.-> Q1["await, aqu-sz, IOPS, throughput"]
-    D -.-> D1["Filesystem capacity and inodes"]
-    P -.-> L["Load average: runnable + uninterruptible tasks"]
+    A["Application / SQL client"] <-->|"SQL request and result"| N
+    subgraph VM["Linux VM"]
+        N["Network interface"] <--> P["PostgreSQL backend process"]
+        P <-->|"Execute instructions"| C["CPU"]
+        P <-->|"Working data and cache"| M["RAM"]
+        P <-->|"Read or write when needed"| Q["Block I/O layer"]
+        Q <--> D["Virtual disk: data files and WAL"]
+    end
 ```
 
-The diagram is a simplified mental model, not an exact execution path for every query. Cached reads may avoid physical disk I/O; durable writes may require WAL flushes. Filesystem capacity describes space, not device speed.
+Read this diagram as a **resource relationship map**, not a mandatory sequence of steps. CPU and RAM work together during query execution. A cached read may avoid physical storage I/O, whereas a durable transaction may need to wait for WAL to be flushed. The arrows show interactions, not timing.
+
+### Diagram 2 — Resource metrics map
+
+Now switch to the DevOps perspective: what can we measure to find out why the same VM is slow?
+
+```mermaid
+flowchart TD
+    S["Slow VM / database"] --- L["System overview<br/>Load average: how many tasks are runnable or blocked?"]
+    L --- C["CPU<br/>us, sy, id, wa, st<br/>Execution, idle, I/O wait, steal"]
+    L --- M["Memory<br/>free, available, swap, si/so<br/>Memory pressure"]
+    L --- F["Disk capacity<br/>Use%, inode usage<br/>Space and file creation"]
+    L --- D["Disk I/O<br/>IOPS, throughput, await, aqu-sz, util<br/>Storage performance"]
+    L --- N["Network<br/>RX/TX errors, drops, sockets<br/>Communication signals"]
+    L --- P["Processes<br/>PID, CPU, state, NLWP<br/>Which workload is affected?"]
+```
+
+The lines group inspection topics; they are **not request paths or causal arrows**. Load average is a system-wide signal of runnable tasks and tasks in uninterruptible sleep, not a breakdown of these resources. Each resource group answers a different question.
+
+| Question | Start with |
+|---|---|
+| Is the system busy or are tasks waiting? | `uptime`, `vmstat` |
+| Is CPU execution capacity exhausted? | `top`, per-CPU usage |
+| Is the VM under memory pressure? | `free -m`, `vmstat` |
+| Can applications still store data and create files? | `df -h`, `df -i` |
+| Is storage completing requests fast enough? | `iostat -dxk` |
+| Are there signs of network problems? | `ip -s link`, `ss` |
+| Which workload is consuming or waiting for resources? | `ps`, `top`, `pidstat` |
 
 ### Inspection roadmap
 
@@ -305,6 +327,28 @@ Start with the symptom, inspect the system overview, then investigate the releva
 | Increasing network errors | Interface and network path |
 
 These are starting hypotheses, not proof of root cause. Collect multiple samples during the symptom, make a targeted change, then measure again.
+
+### Diagram 3 — How a storage bottleneck can affect other metrics
+
+Return to the running example after inspecting all seven resource groups. Imagine that PostgreSQL issues I/O requests faster than the storage path can complete them for a sustained period.
+
+```mermaid
+flowchart TD
+    P["PostgreSQL issues reads and writes"] --> Q["Outstanding block I/O requests"]
+    Q --> D["Storage completes I/O slowly"]
+    D --> W["Requests take longer to complete"]
+    W --> A["Disk await increases"]
+    W --> B["Outstanding requests may accumulate: aqu-sz rises"]
+    W --> C["Some database tasks block waiting for I/O"]
+    C --> E["More tasks in D state can raise load average"]
+    C --> F["Idle CPU time with outstanding I/O may raise wa"]
+    C --> G["Query completion slows"]
+    G --> H["API response latency increases"]
+```
+
+Read the solid arrows here as **possible causal relationships**. In this example, they connect storage, process, CPU and system-level observations. They are not universal rules: a slow disk does not guarantee high I/O wait, and high load or D state alone does not prove a storage bottleneck. Other workloads may keep CPUs busy while database tasks wait.
+
+The key distinction is that available RAM and free filesystem space measure capacity, while await and outstanding I/O describe performance. Correlate samples taken during the same symptom before deciding what to change.
 
 ### Example conclusion: what would we do?
 
