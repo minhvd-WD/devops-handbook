@@ -1,12 +1,63 @@
 # Linux VM Resource Inspection: From Metrics to Bottlenecks
 
-*DevOps Handbook #001 — Linux Fundamentals*
+*DevOps Handbook #001 — Linux Fundamentals · Version 2.0*
 
 ## Introduction
 
 When a virtual machine becomes slow, increasing its CPU, memory, or disk resources may seem like the easiest solution. However, without understanding the actual bottleneck, adding resources may increase costs without improving performance.
 
 In this article, we will explore how to inspect a Linux VM using common command-line tools, understand the metrics they report, and decide what to investigate next.
+
+
+## Running example: a slow PostgreSQL VM
+
+Imagine an API whose p95 response time rises from 120 ms to 1.8 s during peak traffic. PostgreSQL queries start timing out. The team proposes adding CPU and RAM.
+
+The database runs on a Linux VM with 4 vCPUs, 8 GiB RAM, a 30 GiB root filesystem and a 100 GiB data volume mounted at `/data`. PostgreSQL data and WAL are on that volume. Our goal is to identify which resource is limiting request completion before changing the VM.
+
+All outputs in this running example are **synthetic teaching data**, collected conceptually during the same incident. They are abbreviated, not a recording from a real production system.
+
+### Where each metric fits
+
+A database request travels through multiple resources. A delay anywhere along the path can increase application latency.
+
+```mermaid
+flowchart TD
+    A["API client"] --> N["Network interface"]
+    N --> P["PostgreSQL backend process"]
+    P --> C["CPU: execute query"]
+    C --> M["RAM: buffers and page cache"]
+    M -->|"Cache miss or durable write"| Q["Block I/O queue"]
+    Q --> D["Virtual disk / storage backend"]
+    N -.-> N1["RX/TX errors, drops, socket statistics"]
+    P -.-> P1["Process CPU, state, thread count"]
+    C -.-> C1["CPU us, sy, id, wa, st"]
+    M -.-> M1["Free, available, swap, si/so"]
+    Q -.-> Q1["await, aqu-sz, IOPS, throughput"]
+    D -.-> D1["Filesystem capacity and inodes"]
+    P -.-> L["Load average: runnable + uninterruptible tasks"]
+```
+
+The diagram is a simplified mental model, not an exact execution path for every query. Cached reads may avoid physical disk I/O; durable writes may require WAL flushes. Filesystem capacity describes space, not device speed.
+
+### Inspection roadmap
+
+We will use the same three questions at every step: **What do we observe? What does it mean? What should we check next?** Follow the steps even if one resource looks suspicious: multiple bottlenecks can coexist.
+
+```mermaid
+flowchart TD
+    A["Symptom: slow queries and API responses"] --> B["1. System overview: load and CPU count"]
+    B --> C["2. CPU: execution, idle, wait, steal"]
+    C --> D["3. Memory: available and swap activity"]
+    D --> E["4. Disk capacity: space and inodes"]
+    E --> F["5. Disk I/O: latency, queues, throughput"]
+    F --> G["6. Network: errors, drops, connections"]
+    G --> H["7. Processes: identify affected workload"]
+    H --> I["Correlate evidence and test a targeted change"]
+    I --> J{"Latency and resource metrics improve?"}
+    J -->|"Yes"| K["Validate under comparable traffic"]
+    J -->|"No"| B
+```
 
 ## 1. System overview
 
@@ -19,6 +70,14 @@ uptime
 The command shows the current time, uptime, logged-in users, and load averages over the last 1, 5, and 15 minutes. Linux load average reflects runnable tasks and tasks in uninterruptible sleep, often waiting for I/O. It is not a CPU percentage.
 
 On a VM with four online logical CPUs, a sustained load of four could represent CPU demand matching capacity if the tasks are CPU-bound. A similar load could also result from blocked I/O. Compare load with CPU capacity and task states before drawing conclusions.
+
+### In our scenario
+
+```text
+14:20:00 up 21 days,  2 users,  load average: 9.80, 8.40, 7.20
+```
+
+Demand has increased, and the 1-minute load is above the VM's four logical CPUs. But load includes uninterruptible tasks as well as runnable tasks, so we cannot tell whether CPUs are saturated or tasks are blocked. Next, inspect CPU states.
 
 **Quiz metric:** 1-minute load average (number of tasks, averaged).
 
@@ -43,6 +102,21 @@ The first command reports online logical CPUs in the guest. Process affinity and
 
 All CPU state values above are percentages. High idle time does not rule out a saturated single CPU. High I/O wait warrants investigating I/O, but does not directly measure storage latency. Sustained steal time may indicate hypervisor contention.
 
+### In our scenario
+
+```text
+$ getconf _NPROCESSORS_ONLN
+4
+
+$ top -b -n 2 -d 1
+# Last CPU summary only:
+%Cpu(s): 8.0 us, 5.0 sy, 0.0 ni, 35.0 id, 52.0 wa, 0.0 hi, 0.0 si, 0.0 st
+```
+
+Think of this as 100 units of aggregate CPU time: 13 executing code, 35 idle, and 52 accounted as I/O wait. These are time categories, not percentages of requests. There is no strong evidence of aggregate CPU execution saturation in this sample. High wait makes I/O a priority hypothesis. Check individual cores with `mpstat -P ALL 1 5` if sysstat is installed; a busy single core could still be hidden by the aggregate.
+
+Before blaming storage, check whether memory pressure could be driving extra I/O.
+
 **Quiz metrics:** Online logical CPUs, idle, I/O wait, steal.
 
 ## 3. Memory inspection
@@ -66,6 +140,27 @@ vmstat 1 5
 
 Linux uses RAM for caching to improve performance. Low free memory does not necessarily indicate memory pressure. Available memory is generally a more useful starting point. Occupied swap alone does not prove active swapping: check `si` and `so` in subsequent `vmstat` samples for swap activity.
 
+### In our scenario
+
+```text
+$ free -m
+              total  used  free  shared  buff/cache  available
+Mem:           8192  2600   300      80        5292       5400
+Swap:          2048   256  1792
+
+$ vmstat 1 5
+# Selected columns, interval samples only:
+ r  b  si  so
+ 1  8   0   0
+ 2  7   0   0
+ 1  9   0   0
+ 1  8   0   0
+```
+
+Only 300 MiB is completely unused, yet roughly 5.3 GiB is estimated available. Swap has occupied space, but the sampled swap-in and swap-out rates are zero. The `b` column shows tasks blocked waiting for I/O; `r` shows runnable tasks. This supports the waiting hypothesis rather than sustained memory pressure. It does not rule out intermittent pressure or application-specific memory limits.
+
+Next, check the filesystems used by PostgreSQL.
+
 **Quiz metrics:** Total memory, free memory, available memory, used swap.
 
 ## 4. Disk capacity
@@ -80,6 +175,24 @@ lsblk
 `df` reports mounted filesystem capacity, while `lsblk` lists block devices and their relationships. `df -P /` displays the usage percentage for the root filesystem; `df -Pi /` displays its inode usage percentage.
 
 An inode stores filesystem metadata. Exhausting inodes can prevent file creation even if byte capacity remains. Filesystem capacity and disk performance are separate concerns.
+
+### In our scenario
+
+```text
+$ df -h / /data
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        30G    9G   21G  30% /
+/dev/vdb1       100G   40G   60G  40% /data
+
+$ df -Pi / /data
+Filesystem       Inodes  IUsed    IFree IUse% Mounted on
+/dev/vda1       1966080  82000  1884080    5% /
+/dev/vdb1       6553600 131072  6422528    2% /data
+```
+
+Neither filesystem is close to running out of space or inodes. Use `lsblk` or `findmnt -T /data` to map the database filesystem to its underlying device. Here it is `vdb`.
+
+A disk can have plenty of free space and still process requests slowly. We now need performance metrics for that device.
 
 **Quiz metrics:** Root filesystem usage and inode usage (%).
 
@@ -101,6 +214,22 @@ This command requires the sysstat package. It reports extended device statistics
 
 High latency together with a growing queue can suggest a storage bottleneck. Throughput alone does not establish saturation. On parallel devices and virtual storage, %util alone is not a reliable capacity limit. Inspect the device relevant to the workload; the quiz names a device selected from the report for reading practice.
 
+### In our scenario
+
+```text
+$ iostat -dxk -y 1 1
+# Selected columns:
+Device  r/s  w/s  rkB/s  wkB/s  r_await  w_await  aqu-sz  %util
+vda       2    3     16     24      1.0      2.0    0.01    1.0
+vdb      80  120   1280   1920     45.0     70.0   12.00   95.0
+```
+
+Imagine requests entering a queue before being served by storage. IOPS counts completed requests per second; throughput counts their data volume per second; await measures elapsed time per request, including queue and service time; aqu-sz describes the average number of outstanding requests. %util measures time with I/O in progress, not remaining capacity.
+
+The data volume has much higher latency than the root disk and around 12 outstanding requests on average. Together with the earlier blocked tasks and I/O wait, this makes the storage path the leading bottleneck hypothesis. A queue is not inherently bad; compare with normal latency, device capabilities, and repeated samples such as `iostat -dxk -y 1 5`.
+
+Next, inspect network signals and identify which workload is waiting for or generating I/O.
+
 **Quiz metrics:** Read throughput and average read latency.
 
 ## 6. Network inspection
@@ -114,6 +243,20 @@ ss -s
 
 RX/TX errors are cumulative counters, not rates. Compare snapshots over time to see whether errors are increasing. Drops and errors are different indicators; inspect the relevant interface and network path before concluding that the network is the bottleneck.
 
+### In our scenario
+
+```text
+$ ip -s link show dev eth0
+# Selected counters from two observations, 10 seconds apart:
+             RX errors  RX drops  TX errors  TX drops
+Sample 1             0         2          0         0
+Sample 2             0         2          0         0
+```
+
+The counters are unchanged, so these samples do not show new interface errors or drops. That weakens the local interface-error hypothesis, but does not rule out congestion, retransmissions, remote network problems, or connection pool exhaustion. If symptoms warrant it, inspect `ss -ti` and measure latency along the actual client-to-database path.
+
+Now connect the system-level observations to processes.
+
 **Quiz metrics:** RX errors and TX errors on a named non-loopback interface.
 
 ## 7. Process inspection
@@ -124,6 +267,26 @@ top
 ```
 
 A process can contain multiple threads. Threads share process resources but can have separate execution states. The `NLWP` column shows the number of threads in a process. A large thread count does not necessarily indicate high CPU usage. Use `top` and process states to investigate workloads responsible for resource pressure.
+
+### In our scenario
+
+```bash
+ps -eo pid,stat,nlwp,comm
+pidstat -d 1 5
+```
+
+```text
+# Selected process rows:
+ PID STAT NLWP COMMAND
+1421 S       1 postgres
+1724 D       1 postgres
+1725 D       1 postgres
+1726 D       1 postgres
+```
+
+Several PostgreSQL backends are in state D (uninterruptible sleep), which is consistent with the blocked tasks observed earlier. D state alone does not identify the exact wait or prove that a particular process generates the most I/O. PostgreSQL typically uses multiple backend processes rather than one thread per connection in a single process.
+
+Use `pidstat -d 1 5` (sysstat) to inspect per-process I/O, and correlate PostgreSQL wait events, query timings and storage telemetry during the slowdown. This connects the VM-level symptoms to the database workload.
 
 **Quiz metric:** Thread count of a named PID.
 
@@ -142,6 +305,22 @@ Start with the symptom, inspect the system overview, then investigate the releva
 | Increasing network errors | Interface and network path |
 
 These are starting hypotheses, not proof of root cause. Collect multiple samples during the symptom, make a targeted change, then measure again.
+
+### Example conclusion: what would we do?
+
+| Evidence from the running example | Interpretation |
+|---|---|
+| Load 9.8, 4 vCPUs, 13% CPU execution time | High load is not explained by aggregate CPU execution alone |
+| 52% I/O wait and 7–9 blocked tasks | Work appears to be waiting |
+| 5,400 MiB available RAM, no sampled swap activity | No strong evidence of sustained RAM pressure |
+| Data filesystem 40% used, 2% inodes used | Capacity exhaustion is unlikely |
+| Data disk read/write await 45/70 ms, average queue 12 | Storage latency is the strongest current lead |
+| Interface error/drop counters unchanged | No observed increase in these local counters |
+| PostgreSQL backends in D state | Database workload is affected; investigate its waits |
+
+**Working diagnosis:** storage I/O is the leading bottleneck, not a proven root cause. Do not immediately add CPU, RAM, or disk capacity. Determine whether the latency comes from workload demand, storage limits, competing I/O, or the underlying storage service. Compare PostgreSQL wait events and device metrics against the normal baseline.
+
+If the evidence confirms a storage limit, test a targeted intervention (for example, addressing an I/O-heavy query or increasing provisioned storage performance if supported). Validate using comparable traffic: query/API p95 latency, timeout rate, disk await, queue length and load average. A successful infrastructure change must improve the workload symptom, not merely change a metric.
 
 ## 9. Interactive lab
 
