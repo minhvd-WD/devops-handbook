@@ -156,6 +156,77 @@ Choose 1–10 questions. The script randomly selects distinct metrics from secti
 
 The lab trains metric identification, not root-cause diagnosis. A correct numeric answer does not establish whether a VM is healthy.
 
+## 10. Q&A — Practical troubleshooting
+
+The goal is to explain the metrics in your own words and decide what to inspect next. These are illustrative snapshots, not actual incident data. Write your answers before looking for solutions. For each case, explain the observations, propose the next commands and state what evidence would justify an infrastructure change.
+
+### Q1. Slow application despite available CPU capacity
+
+A VM has 8 online logical CPUs. An application is responding slowly, and the team suggests adding more vCPUs.
+
+```text
+load average: 1.20, 1.10, 1.05
+%Cpu(s): 12.5 us, 0.0 sy, 0.0 ni, 87.5 id, 0.0 wa, 0.0 hi, 0.0 si, 0.0 st
+
+ PID  %CPU  COMMAND
+ 842  100.0 app
+```
+
+- How can a process show 100% CPU while the VM still has 87.5% idle CPU?
+- What does the load average tell you in this case?
+- Which commands and metrics would you check before deciding whether to add vCPUs?
+
+**My answer:**
+
+<!-- Write your answer here. -->
+
+### Q2. Low free memory — should we add RAM?
+
+A VM reports the following memory usage. The team is concerned because free RAM is low.
+
+```text
+              total  used  free  shared  buff/cache  available
+Mem:           8192  2500   200      80        5492       5692
+Swap:          2048   512  1536
+
+vmstat (interval samples):
+ si  so
+  0   0
+  0   0
+  0   0
+```
+
+- What is the difference between free and available memory?
+- Does occupied swap mean the system is actively swapping?
+- Is there sufficient evidence to add RAM? What would you monitor next?
+
+**My answer:**
+
+<!-- Write your answer here. -->
+
+### Q3. High load, slow database, but plenty of disk space
+
+A database on a 4-vCPU VM is responding slowly. The following observations are collected during the slowdown.
+
+```text
+load average: 9.80, 8.40, 7.20
+%Cpu(s): 8.0 us, 5.0 sy, 0.0 ni, 35.0 id, 52.0 wa, 0.0 hi, 0.0 si, 0.0 st
+
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vdb1       100G   40G   60G  40% /data
+
+Device  r/s  w/s  r_await  w_await  aqu-sz  %util
+vdb      80  120     45.0     70.0    12.0   95.0
+```
+
+- Why can load average be high even though relatively little CPU time is spent executing code?
+- Does 60 GB of available disk space rule out a storage performance problem? Explain the I/O metrics.
+- What would you inspect next to confirm the bottleneck, identify the affected workload and choose an appropriate action?
+
+**My answer:**
+
+<!-- Write your answer here. -->
+
 ## Key takeaways
 
 Inspect before scaling. Understand the difference between utilization, saturation and errors. Distinguish capacity from performance. Compare multiple metrics and validate your conclusions using observations over time.
