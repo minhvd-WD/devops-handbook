@@ -1,6 +1,6 @@
 # Linux VM Resource Inspection: From Metrics to Bottlenecks
 
-*DevOps Handbook #001 — Linux Fundamentals · Version 2.1*
+*DevOps Handbook #001 — Linux Fundamentals · Version 2.2*
 
 ## Introduction
 
@@ -17,9 +17,9 @@ The database runs on a Linux VM with 4 vCPUs, 8 GiB RAM, a 30 GiB root filesyste
 
 All outputs in this running example are **synthetic teaching data**, collected conceptually during the same incident. They are abbreviated, not a recording from a real production system.
 
-### Diagram 1 — VM resource architecture
+### How a VM handles database requests
 
-First, understand what the VM does. An application sends a SQL request over the network to a PostgreSQL backend process. That process uses CPU to execute instructions and RAM for working data and cache. It requests storage I/O when necessary.
+An application sends a SQL request over the network to a PostgreSQL backend process. That process uses CPU to execute instructions and RAM for working data and cache. It requests storage I/O when necessary.
 
 ```mermaid
 flowchart TD
@@ -33,11 +33,11 @@ flowchart TD
     end
 ```
 
-Read this diagram as a **resource relationship map**, not a mandatory sequence of steps. CPU and RAM work together during query execution. A cached read may avoid physical storage I/O, whereas a durable transaction may need to wait for WAL to be flushed. The arrows show interactions, not timing.
+These resource relationships describe how a database uses the VM, rather than a mandatory sequence of steps. CPU and RAM work together during query execution. A cached read may avoid physical storage I/O, whereas a durable transaction may need to wait for WAL to be flushed. The arrows show interactions, not timing.
 
-### Diagram 2 — Resource metrics map
+### What resource metrics tell us
 
-Now switch to the DevOps perspective: what can we measure to find out why the same VM is slow?
+When database requests slow down, resource metrics help distinguish CPU contention, memory pressure, storage latency and network problems.
 
 ```mermaid
 flowchart TD
@@ -62,7 +62,7 @@ The lines group inspection topics; they are **not request paths or causal arrows
 | Are there signs of network problems? | `ip -s link`, `ss` |
 | Which workload is consuming or waiting for resources? | `ps`, `top`, `pidstat` |
 
-### Inspection roadmap
+### Resource inspection workflow
 
 We will use the same three questions at every step: **What do we observe? What does it mean? What should we check next?** Follow the steps even if one resource looks suspicious: multiple bottlenecks can coexist.
 
@@ -328,7 +328,7 @@ Start with the symptom, inspect the system overview, then investigate the releva
 
 These are starting hypotheses, not proof of root cause. Collect multiple samples during the symptom, make a targeted change, then measure again.
 
-### Diagram 3 — How a storage bottleneck can affect other metrics
+### How a storage bottleneck propagates
 
 Return to the running example after inspecting all seven resource groups. Imagine that PostgreSQL issues I/O requests faster than the storage path can complete them for a sustained period.
 
@@ -346,7 +346,7 @@ flowchart TD
     G --> H["API response latency increases"]
 ```
 
-Read the solid arrows here as **possible causal relationships**. In this example, they connect storage, process, CPU and system-level observations. They are not universal rules: a slow disk does not guarantee high I/O wait, and high load or D state alone does not prove a storage bottleneck. Other workloads may keep CPUs busy while database tasks wait.
+Storage delays can affect process states, CPU accounting and system load. These relationships are conditional: a slow disk does not guarantee high I/O wait, and high load or D state alone does not prove a storage bottleneck. Other workloads may keep CPUs busy while database tasks wait.
 
 The key distinction is that available RAM and free filesystem space measure capacity, while await and outstanding I/O describe performance. Correlate samples taken during the same symptom before deciding what to change.
 
